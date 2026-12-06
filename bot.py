@@ -1,14 +1,22 @@
-"""Watermark bot (simple): image bhejo -> corner mein text (upar) + logo (neeche) lagke wapas.
-Logo = repo mein watermark.png, text = Render ke Environment mein WATERMARK_TEXT."""
+"""Watermark bot: image bhejo -> corner mein text (upar) + logo (neeche) lagke wapas.
+Logo = repo mein watermark.png, text = Render ke Environment mein WATERMARK_TEXT.
+
+NAYA: Episode cover feature
+ - Channel me poster aaye (ya poster ko bot ke private chat me forward karo) -> MongoDB me save
+ - Bot ko video bhejo -> show/episode detect -> poster pe watermark -> video usi cover ke saath wapas
+"""
 import asyncio
 import io
 import logging
 import os
 import re
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+import httpx
 from PIL import Image, ImageColor, ImageDraw, ImageFont, ImageOps
+from pymongo import MongoClient
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
@@ -31,6 +39,8 @@ STROKE_COLOR = os.getenv("WATERMARK_STROKE_COLOR", "#000000")  # text ke outline
 STROKE = int(os.getenv("WATERMARK_STROKE", "5"))            # outline ki motai (0 = bina outline)
 ALLOWED = {int(x) for x in os.getenv("ALLOWED_USERS", "").replace(",", " ").split() if x.isdigit()}
 # ALLOWED_USERS khali = sab use kar sakte hain
+
+MONGO_URI = os.getenv("MONGO_URI")                          # NAYA: MongoDB Atlas connection string
 
 
 # ================================================================ WATERMARK
@@ -145,32 +155,152 @@ def apply_watermark(data: bytes):
     return out.getvalue(), "jpg"
 
 
+# ================================================================ EPISODE COVER (NAYA)
+STOP = {"and", "the", "of", "a", "to", "in", "on", "at", "for", "with"}
+SE_RE = re.compile(r"S(\d{1,2})[\s._\-]*E(\d{1,4})", re.I)
+_posters = None
+
+
+def posters():
+    """MongoDB collection (pehli baar use pe connect hota hai). MONGO_URI na ho to None."""
+    global _posters
+    if _posters is None and MONGO_URI:
+        _posters = MongoClient(MONGO_URI, serverSelectionTimeoutMS=8000)["botdb"]["posters"]
+    return _posters
+
+
+def norm(s):
+    return re.sub(r"[^a-z0-9]", "", s.lower())
+
+
+def toks(s):
+    return set(re.findall(r"[a-z0-9]+", s.lower())) - STOP
+
+
+def field(caption, name):
+    m = re.search(rf"^{name}\s*:\s*(.+)$", caption, re.I | re.M)
+    return m.group(1).strip() if m else None
+
+
+def to_int(s):
+    m = re.search(r"\d+", s or "")
+    return int(m.group()) if m else None
+
+
+def parse_poster(caption):
+    """Poster caption (Show Name / Season Number / Episode Number / Episode Title) se data nikalta hai."""
+    if not caption:
+        return None
+    show = field(caption, "Show Name")
+    title = field(caption, "Episode Title")
+    if not show or not title:
+        return None
+    return {
+        "show": norm(show),
+        "show_raw": show,
+        "title": title,
+        "season": to_int(field(caption, "Season Number")),
+        "ep": to_int(field(caption, "Episode Number")),
+        "date": field(caption, "Release Date"),
+    }
+
+
+def save_poster_sync(info, file_id):
+    if info["ep"] is not None:
+        key = f"{info['show']}|{info['season'] or 0}|{info['ep']}"
+    else:
+        key = f"{info['show']}|{norm(info['title'])}"
+    doc = dict(info, file_id=file_id, ts=time.time())
+    posters().update_one({"_id": key}, {"$set": doc}, upsert=True)
+
+
+def find_poster_sync(text):
+    """video ke naam/caption se poster dhundta hai -> (doc, note). Nahi mila to (None, reason)."""
+    col = posters()
+    flat = norm(text)
+    shows = sorted(col.distinct("show"), key=len, reverse=True)
+    show = next((s for s in shows if s and s in flat), None)
+    if not show:
+        return None, "Is video ka show database me nahi mila (pehle uska poster save karo)."
+
+    # Tareeka 1: season + episode number (S01E39)
+    m = SE_RE.search(text)
+    if m:
+        season, ep = int(m.group(1)), int(m.group(2))
+        doc = col.find_one({"show": show, "season": season, "ep": ep}) \
+            or col.find_one({"show": show, "ep": ep})
+        if doc:
+            return doc, ""
+
+    # Tareeka 2: episode title ke words
+    cands = list(col.find({"show": show}).sort("ts", -1))
+    ft = toks(text)
+
+    def score(d):
+        t = toks(d["title"]) - toks(d["show_raw"])
+        return len(t & ft) / len(t) if t else 0
+
+    best = max(cands, key=score)
+    if score(best) >= 0.6:
+        return best, ""
+
+    # Tareeka 3: sabse naya poster
+    return cands[0], f"Exact match nahi mila, '{cands[0]['title']}' wala sabse naya poster lagaya."
+
+
 # ================================================================ HANDLERS
 def allowed(update: Update) -> bool:
-    return not ALLOWED or update.effective_user.id in ALLOWED
+    u = update.effective_user
+    return not ALLOWED or (u is not None and u.id in ALLOWED)
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not allowed(update):
         return
     await update.message.reply_text(
-        "🖼 Koi bhi image bhejo, main watermark laga ke wapas bhej dunga.\n\n"
+        "🖼 Koi bhi image bhejo, main watermark laga ke wapas bhej dunga.\n"
+        "🎬 Episode ki video bhejo, main uska poster watermark karke cover laga dunga.\n\n"
         "💡 Full quality chahiye to image ko <b>File / Document</b> ki tarah bhejo.",
         parse_mode="HTML",
     )
 
 
 async def on_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    msg = update.effective_message
+    info = parse_poster(msg.caption)
+
+    # Channel ka poster: chupchap database me save (channel me kuch reply nahi karta)
+    if update.channel_post is not None:
+        if info and posters() is not None:
+            try:
+                await asyncio.to_thread(save_poster_sync, info, msg.photo[-1].file_id)
+                log.info("Poster saved: %s - %s", info["show_raw"], info["title"])
+            except Exception:
+                log.exception("poster save fail")
+        return
+
     if not allowed(update):
         return
+
+    # Private chat me poster forward kiya (caption me Show Name/Episode Title) -> save
+    if info and posters() is not None:
+        try:
+            await asyncio.to_thread(save_poster_sync, info, msg.photo[-1].file_id)
+            await msg.reply_text(f"✅ Saved: {info['show_raw']} - {info['title']}")
+        except Exception as e:
+            log.exception("poster save fail")
+            await msg.reply_text(f"❌ Poster save nahi hua: {e}")
+        return
+
+    # Normal image -> watermark
     try:
-        f = await update.message.photo[-1].get_file()
+        f = await msg.photo[-1].get_file()
         data = bytes(await f.download_as_bytearray())
         out, _ = await asyncio.to_thread(apply_watermark, data)
-        await update.message.reply_photo(io.BytesIO(out))
+        await msg.reply_photo(io.BytesIO(out))
     except Exception as e:
         log.exception("photo fail")
-        await update.message.reply_text(f"❌ Image process nahi hui: {e}")
+        await msg.reply_text(f"❌ Image process nahi hui: {e}")
 
 
 async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -186,6 +316,46 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         log.exception("document fail")
         await update.message.reply_text(f"❌ Image process nahi hui: {e}")
+
+
+async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Video aayi -> show/episode detect -> poster pe watermark -> video cover ke saath wapas."""
+    if not allowed(update):
+        return
+    msg = update.message
+    if posters() is None:
+        return await msg.reply_text("❌ MONGO_URI set nahi hai (Render Environment me daalo).")
+    v = msg.video
+    text = f"{v.file_name or ''} {msg.caption or ''}"
+    try:
+        doc, note = await asyncio.to_thread(find_poster_sync, text)
+        if not doc:
+            return await msg.reply_text(f"❌ {note}")
+
+        f = await context.bot.get_file(doc["file_id"])
+        data = bytes(await f.download_as_bytearray())
+        img, ext = await asyncio.to_thread(apply_watermark, data)
+        mime = "image/png" if ext == "png" else "image/jpeg"
+
+        async with httpx.AsyncClient(timeout=120) as c:
+            r = await c.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/sendVideo",
+                data={
+                    "chat_id": msg.chat_id,
+                    "video": v.file_id,
+                    "cover": "attach://cover",
+                    "caption": msg.caption or "",
+                },
+                files={"cover": (f"cover.{ext}", img, mime)},
+            )
+        res = r.json()
+        if not res.get("ok"):
+            return await msg.reply_text(f"❌ Telegram error: {str(res)[:300]}")
+        if note:
+            await msg.reply_text(f"⚠️ {note}")
+    except Exception as e:
+        log.exception("video fail")
+        await msg.reply_text(f"❌ Video process nahi hui: {e}")
 
 
 # ================================================================ MAIN
@@ -220,7 +390,8 @@ def main():
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(MessageHandler(filters.PHOTO, on_photo))
-    app.add_handler(MessageHandler(filters.Document.IMAGE, on_document))
+    app.add_handler(MessageHandler(filters.Document.IMAGE & filters.ChatType.PRIVATE, on_document))
+    app.add_handler(MessageHandler(filters.VIDEO & filters.ChatType.PRIVATE, on_video))
     log.info("Watermark bot chalu ho gaya")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
